@@ -81,6 +81,7 @@ database_padrao = "workspace_db"   # USE de cada execução e database do DDL; "
 A sessão do Glue é a parte cara: leva de 30 a 90 s para subir e cobra enquanto está ativa. Por isso ela é criada **uma vez** e reaproveitada:
 
 - A sessão pertence ao app, não à aba do navegador: recarregar a página ou abrir outra aba continua usando a mesma.
+- **Uma query por vez em cada sessão.** Se outra aba (ou uma execução que a tela interrompeu) ainda tem uma query rodando, a nova execução avisa que a sessão está ocupada: nada é enviado e nada é cancelado sem você pedir. **⏹️ Cancelar execução** interrompe a query em andamento.
 - **Antes de cada execução, o status é conferido.** Se a sessão caiu (tempo sem uso, erro), outra é criada na hora. Se ela cair entre a conferência e o envio da query, a AWS recusa o envio e a ferramenta cria outra sessão e reenvia; uma query que chegou a rodar nunca é reenviada.
 - Se o app foi reiniciado e você tem uma sessão criada antes **com a mesma configuração**, ela é reaproveitada em vez de pagar outra. Sessões com outra configuração aparecem na barra lateral com **♻️ Reaproveitar** ou **⏹️ Encerrar**.
 - **▶️ Iniciar sessão agora** sobe a sessão em segundo plano: dá para continuar montando a query enquanto isso. Com `iniciar_ao_abrir = true`, isso acontece sozinho quando o app abre.
@@ -220,7 +221,7 @@ O Spark UI não vem ligado: em sessões interativas ele só funciona com um cami
 
 ## Modo Spark local
 
-Para testar a interface sem gastar com a AWS, instale o PySpark da mesma versão do Spark do seu Glue e escolha **Spark local**. Para o Glue 4.0: `pip install "pyspark==3.3.*"`, com Python 3.10 e Java 8, 11 ou 17 (o Glue 4.0 usa Java 8). Para o Glue 5.x: `pip install "pyspark==3.5.*"`, com Python 3.11 e Java 17, como no Glue (o PySpark 3.5 também aceita Java 8 e 11). Para o Glue 6.0: `pip install "pyspark==4.1.*"`, com Python 3.13 e Java 17 ou mais novo. Entradas `s3` funcionam com caminhos locais (ex.: `/dados/arquivo.parquet`). Para ler `s3a://` localmente, adicione `spark.jars.packages = org.apache.hadoop:hadoop-aws:3.3.4` nos argumentos extras. Como no Glue, a sessão local é criada uma vez e o cache das entradas vale entre as execuções.
+Para testar a interface sem gastar com a AWS, instale o PySpark da mesma versão do Spark do seu Glue e escolha **Spark local**. Para o Glue 4.0: `pip install "pyspark==3.3.*"`, com Python 3.10 e Java 8, 11 ou 17 (o Glue 4.0 usa Java 8). Para o Glue 5.x: `pip install "pyspark==3.5.*"`, com Python 3.11 e Java 17, como no Glue (o PySpark 3.5 também aceita Java 8 e 11). Para o Glue 6.0: `pip install "pyspark==4.1.*"`, com Python 3.13 e Java 17 ou mais novo. Entradas `s3` funcionam com caminhos locais (ex.: `/dados/arquivo.parquet`). Para ler `s3a://` localmente, adicione `spark.jars.packages = org.apache.hadoop:hadoop-aws:3.3.4` nos argumentos extras. Como no Glue, a sessão local é criada uma vez e o cache das entradas vale entre as execuções, e roda uma query por vez: se outra aba estiver executando, a nova execução avisa e não roda (as duas dividiriam as mesmas variáveis do código); rode de novo quando a outra terminar.
 
 ## Atualizar o zip do projeto
 

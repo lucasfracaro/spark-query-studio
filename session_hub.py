@@ -12,16 +12,20 @@ continua usando a mesma sessão.
 - Se o app foi reiniciado, uma sessão sua criada antes, com a mesma configuração e ainda ativa, é
   reaproveitada em vez de pagar outra.
 - A sessão pode ser iniciada em segundo plano: dá para continuar editando a query enquanto ela sobe.
+- Uma query por vez em cada sessão: a execução reserva a sessão antes de enviar. Outra aba que tentar
+  rodar enquanto isso recebe o aviso de sessão ocupada; nada é cancelado sem você pedir. No Spark local
+  também: as abas dividem o mesmo processo e as mesmas variáveis do código.
 """
 from __future__ import annotations
 
 import copy
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from engines import TERMINAL_SESSION_STATES, EngineError, poll_intervals
+from engines import ACTIVE_STATEMENT_STATES, TERMINAL_SESSION_STATES, EngineError, poll_intervals
 
 StatusCallback = Callable[[str], None]
 
@@ -30,6 +34,12 @@ STATUS_TTL = {"READY": 20, "PROVISIONING": 4}    # cache do status para desenhar
 SESSION_LOST_ERRORS = {"IllegalSessionStateException", "EntityNotFoundException"}
 BUSY_ERROR = "SessionBusyException"
 BUSY_WAIT_S = 60
+# a query ainda pode estar rodando no Glue: a sessão continua reservada para ela
+UNFINISHED_STATEMENT_STATES = ACTIVE_STATEMENT_STATES | {"CANCELLING"}
+
+
+class ExecutionInProgress(EngineError):
+    """A sessão já tem uma query em andamento (de outra aba ou de uma execução interrompida pela tela)."""
 
 
 @dataclass
@@ -42,7 +52,9 @@ class Slot:
     ready_since: float = 0.0
     last_used: float = 0.0               # fim da última execução
     idle_timeout_min: int | None = None
-    running: dict | None = None          # {"session": id, "id": n} enquanto uma query roda
+    # execução que reservou a sessão: {"execucao": identificador próprio, "session": sessão, "id": statement,
+    # "cancel": cancelamento pedido}. "id" fica None enquanto o Glue não devolve o ID do envio.
+    running: dict | None = None
     starting: bool = False               # iniciando em segundo plano
     progress: str = ""                   # última mensagem do início em segundo plano
     error: str | None = None             # erro do início em segundo plano
@@ -88,7 +100,9 @@ class SessionHub:
         if status is None or status in TERMINAL_SESSION_STATES:
             slot.session_id = slot.fingerprint = None
             slot.ready_since = slot.last_used = 0.0
-            slot.running = slot.adopted = None
+            slot.adopted = None
+            if slot.running and slot.running.get("id") is not None:
+                slot.running = None     # a query enviada acabou junto com a sessão; uma ainda sem ID continua
 
     def _set(self, slot: Slot, session_id: str, fingerprint: str | None, idle: int | None, status: str):
         slot.session_id, slot.fingerprint, slot.idle_timeout_min = session_id, fingerprint, idle
@@ -222,69 +236,129 @@ class SessionHub:
             slot.reusable = [s for s in (slot.reusable or []) if s.get("Id") != session["Id"]]
 
     # ------------------------------------------------------------------ execução
+    def _reserve(self, engine, slot: Slot) -> dict:
+        """Reserva a sessão para uma execução antes do envio: só uma query por vez em cada sessão.
+
+        A reserva tem identificador próprio (o ID do Glue só chega depois do envio). Se outra execução
+        já reservou, nada é enviado nem cancelado: quem chamou recebe ExecutionInProgress."""
+        with self._lock:
+            atual = slot.running
+        if atual is not None and not self._finished(engine, atual):
+            raise ExecutionInProgress(self._ocupada(engine, "Já há uma consulta em andamento nesta sessão (em "
+                                                            "outra aba ou numa execução interrompida)."))
+        with self._lock:
+            if slot.running is not atual:              # outra execução reservou enquanto conferíamos
+                raise ExecutionInProgress(self._ocupada(engine, "Outra consulta acabou de começar nesta sessão."))
+            reserva = {"execucao": uuid.uuid4().hex, "session": None, "id": None, "cancel": False}
+            slot.running = reserva
+        return reserva
+
+    @staticmethod
+    def _ocupada(engine, motivo: str) -> str:
+        if engine.kind == "local":
+            # a consulta local roda neste processo e termina sempre (não há o que cancelar remotamente)
+            return ("Já há uma consulta rodando no Spark local, em outra aba. Espere ela terminar: as duas usariam "
+                    "as mesmas variáveis do código e os resultados poderiam se misturar.")
+        return f"{motivo} Espere ela terminar ou use ⏹️ Cancelar execução."
+
+    @staticmethod
+    def _finished(engine, atual: dict) -> bool:
+        """A query de uma reserva anterior já terminou no Glue? Sem ID ou sem resposta: não dá para saber."""
+        if atual.get("id") is None:
+            return False
+        motor = copy.copy(engine)
+        motor.session_id = atual.get("session")
+        try:
+            return motor.statement_state(atual["id"]) not in UNFINISHED_STATEMENT_STATES
+        except Exception as e:
+            return type(e).__name__ in SESSION_LOST_ERRORS     # a sessão acabou: a query acabou com ela
+
+    def _release(self, slot: Slot, reserva: dict | None):
+        """Libera a sessão, só se a reserva ainda for desta execução."""
+        with self._lock:
+            if reserva is not None and slot.running is reserva:
+                slot.running = None
+
     def run(self, engine, code: str, on_status: StatusCallback = lambda m: None,
             fingerprint: str | None = None, should_cancel: Callable[[], bool] = lambda: False) -> dict:
         slot = self.slot(engine)
-        self.ensure(engine, on_status, fingerprint)
-
-        # uma execução interrompida (você mexeu na tela no meio) pode ter deixado a query anterior
-        # rodando; ela atrasaria esta, então é cancelada
-        anterior = slot.running
-        if anterior and anterior.get("session") == engine.session_id:
-            if engine.cancel_statement(anterior["id"]):
-                on_status("A execução anterior, que tinha ficado rodando, foi cancelada")
-        slot.running = None
-
+        # a sessão é reservada antes de tudo: uma query em andamento (de outra aba, ou de uma execução que a
+        # tela interrompeu) não é atropelada nem cancelada por esta. No Spark local também: duas execuções ao
+        # mesmo tempo dividiriam as variáveis do código (e a reserva local sempre é liberada no fim)
+        reserva = self._reserve(engine, slot)
         enviado = []
 
         def guardar(statement_id: int):
             enviado.append(statement_id)
-            slot.running = {"session": engine.session_id, "id": statement_id}
+            with self._lock:
+                if reserva is not None and slot.running is reserva:   # callback atrasado não mexe em outra
+                    reserva["session"], reserva["id"] = engine.session_id, statement_id
 
-        espera_ocupada = time.time()
-        intervalos = poll_intervals(1.0, 5.0)
-        tentativas_sessao = 0
-        while True:
-            try:
-                res = engine.run(code, on_status, should_cancel=should_cancel, on_submitted=guardar)
-                break
-            except Exception as e:
-                nome = type(e).__name__
-                if enviado or engine.kind == "local":
-                    raise                               # a query chegou a rodar: não reenvia
-                if nome in SESSION_LOST_ERRORS and tentativas_sessao == 0:
-                    tentativas_sessao += 1
-                    on_status("A sessão encerrou antes de receber a query; criando outra…")
-                    with slot.lock:
-                        self._mark(slot, None)
-                    engine.session_id = None
-                    self.ensure(engine, on_status, fingerprint)
-                    continue
-                if nome == BUSY_ERROR and time.time() - espera_ocupada < BUSY_WAIT_S:
-                    on_status("A sessão está ocupada com outra execução; aguardando…")
-                    time.sleep(next(intervalos))
-                    continue
-                if nome == BUSY_ERROR:
-                    raise EngineError("A sessão continua ocupada com outra execução. Espere ela terminar "
-                                      "ou encerre a sessão.") from e
-                raise
-        slot.running = None
+        def cancelar() -> bool:
+            return should_cancel() or bool(reserva and reserva["cancel"])
+
+        try:
+            self.ensure(engine, on_status, fingerprint)
+            espera_ocupada = time.time()
+            intervalos = poll_intervals(1.0, 5.0)
+            tentativas_sessao = 0
+            while True:
+                if reserva is not None and reserva["cancel"]:       # cancelado antes do envio: nem envia
+                    res = {"ok": False, "error": "Execução cancelada.", "traceback": "", "log": []}
+                    break
+                try:
+                    res = engine.run(code, on_status, should_cancel=cancelar, on_submitted=guardar)
+                    break
+                except Exception as e:
+                    nome = type(e).__name__
+                    if enviado or engine.kind == "local":
+                        raise                               # a query chegou a rodar: não reenvia
+                    if nome in SESSION_LOST_ERRORS and tentativas_sessao == 0:
+                        tentativas_sessao += 1
+                        on_status("A sessão encerrou antes de receber a query; criando outra…")
+                        with slot.lock:
+                            self._mark(slot, None)
+                        engine.session_id = None
+                        self.ensure(engine, on_status, fingerprint)
+                        continue
+                    if nome == BUSY_ERROR and time.time() - espera_ocupada < BUSY_WAIT_S:
+                        on_status("A sessão está ocupada com outra execução; aguardando…")
+                        time.sleep(next(intervalos))
+                        continue
+                    if nome == BUSY_ERROR:
+                        raise EngineError("A sessão continua ocupada com outra execução. Espere ela terminar "
+                                          "ou encerre a sessão.") from e
+                    raise
+        except BaseException:
+            # nada chegou ao Glue: a sessão fica livre. Se chegou (falha ao acompanhar, tela interrompida),
+            # a reserva fica com o ID: a query pode continuar rodando e precisa poder ser consultada ou cancelada.
+            if not enviado:
+                self._release(slot, reserva)
+            raise
+        self._release(slot, reserva)
         if engine.kind == "glue":
             slot.last_used = time.time()
             self._mark(slot, "READY")
         return res
 
     def cancel_running(self, engine) -> bool:
-        """Cancela a query que ficou rodando (botão Cancelar). Devolve True se havia o que cancelar."""
+        """Cancela a query em andamento (botão Cancelar). Devolve True se havia o que cancelar.
+
+        Se o Glue ainda não devolveu o ID, o pedido fica registrado e a própria execução cancela assim
+        que receber o ID. A reserva só é liberada quando a query deixou de rodar."""
         slot = self.slot(engine)
-        atual = slot.running
-        if not atual:
-            return False
+        with self._lock:
+            atual = slot.running
+            if not atual:
+                return False
+            if atual.get("id") is None:
+                atual["cancel"] = True
+                return True
         engine.session_id = atual["session"]
-        try:
-            return engine.cancel_statement(atual["id"])
-        finally:
-            slot.running = None
+        cancelou = engine.cancel_statement(atual["id"])   # se falhar, a reserva continua para tentar de novo
+        if engine.statement_state(atual["id"]) not in UNFINISHED_STATEMENT_STATES:
+            self._release(slot, atual)
+        return cancelou
 
     def stop(self, engine, session_id: str | None = None):
         """Encerra a sessão atual (ou a indicada, ex.: uma anterior oferecida para reaproveitar)."""
