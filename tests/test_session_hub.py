@@ -113,19 +113,6 @@ def test_sessao_ocupada_por_muito_tempo_vira_erro_claro(hub, monkeypatch):
         hub.run(_motor(glue), "a")
 
 
-def test_cancela_a_execucao_anterior_que_ficou_rodando(hub):
-    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "AVAILABLE"], output=_saida())
-    motor = _motor(glue)
-    hub.run(motor, "a")
-    slot = hub.slot(motor)
-    slot.running = {"session": slot.session_id, "id": 7}
-    glue.statement_states = ["RUNNING", "CANCELLED", "AVAILABLE"]
-    avisos = []
-    hub.run(motor, "b", avisos.append)
-    assert 7 in glue.cancelled and any("anterior" in a for a in avisos)
-    assert slot.running is None
-
-
 def test_cancelar_pelo_botao(hub):
     glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "CANCELLED"])
     motor = _motor(glue)
@@ -134,6 +121,181 @@ def test_cancelar_pelo_botao(hub):
     assert hub.cancel_running(motor) is True
     assert glue.cancelled == [3] and slot.running is None
     assert hub.cancel_running(motor) is False
+
+
+# --------------------------------------------------------------------------- duas execuções na mesma sessão (QA-01)
+# A e B são duas abas (dois motores) da mesma conta/região. A intercalação é feita com callbacks:
+# B roda dentro de um callback de A, sem threads nem sleep.
+class _Rerun(BaseException):
+    """Como o RerunException do Streamlit: interrompe a espera sem ser uma Exception."""
+
+
+class ThrottlingException(Exception):
+    pass
+
+
+def _b_tenta_rodar(hub, glue, saidas):
+    try:
+        saidas.append(hub.run(_motor(glue), "b"))
+    except EngineError as e:
+        saidas.append(e)
+
+
+@pytest.mark.parametrize("momento", ["antes_do_id", "depois_do_id"])
+def test_outra_aba_nao_envia_nem_cancela_a_execucao_em_andamento(hub, momento):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "RUNNING", "AVAILABLE"],
+                          output=_saida())
+    saidas_b = []
+    if momento == "antes_do_id":                     # A já chamou run_statement, o Glue ainda não devolveu o ID
+        enviar = glue.run_statement
+
+        def run_statement_de_a(SessionId, Code):
+            if not saidas_b:
+                _b_tenta_rodar(hub, glue, saidas_b)
+            return enviar(SessionId, Code)
+
+        glue.run_statement = run_statement_de_a
+        avisos_a = lambda m: None                    # noqa: E731
+    else:                                            # A já recebeu o ID e está acompanhando a query
+        def avisos_a(m):
+            if m.startswith("Query:") and not saidas_b:
+                _b_tenta_rodar(hub, glue, saidas_b)
+
+    motor_a = _motor(glue)
+    assert hub.run(motor_a, "a", avisos_a)["ok"]
+    assert len(saidas_b) == 1 and isinstance(saidas_b[0], EngineError) and "em andamento" in str(saidas_b[0])
+    assert [c for _, c in glue.statements] == ["a"]   # uma submissão
+    assert glue.cancelled == []                       # nenhum cancelamento automático
+    assert len(glue.created) == 1                     # nenhuma sessão extra
+    assert hub.slot(motor_a).running is None
+
+
+def test_depois_que_a_termina_b_usa_a_sessao_e_callback_atrasado_de_a_nao_apaga_b(hub):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "AVAILABLE"], output=_saida())
+    motor_a = _motor(glue)
+    callbacks_de_a = []
+    rodar = motor_a.run
+
+    def run_de_a(code, on_status, **kw):
+        callbacks_de_a.append(kw["on_submitted"])
+        return rodar(code, on_status, **kw)
+
+    motor_a.run = run_de_a
+    assert hub.run(motor_a, "a")["ok"]
+    slot = hub.slot(motor_a)
+    assert slot.running is None
+
+    durante_b = []
+
+    def avisos_b(m):
+        if m.startswith("Query:") and not durante_b:
+            callbacks_de_a[0](99)                     # o on_submitted de A chega atrasado
+            durante_b.append(dict(slot.running))
+
+    glue.statement_states = ["RUNNING", "AVAILABLE"]
+    assert hub.run(_motor(glue), "b", avisos_b)["ok"]
+    assert durante_b[0]["id"] == 2 and durante_b[0]["session"] == slot.session_id   # continua sendo o de B
+    assert [c for _, c in glue.statements] == ["a", "b"] and len(glue.created) == 1 and glue.cancelled == []
+    assert slot.running is None
+
+
+def test_falha_antes_do_envio_libera_a_sessao(hub):
+    glue = FakeGlueClient(session_states=["READY"], output=_saida(), run_errors=[RuntimeError("rede caiu")])
+    motor = _motor(glue)
+    with pytest.raises(RuntimeError):
+        hub.run(motor, "a")
+    assert hub.slot(motor).running is None
+    assert hub.run(_motor(glue), "b")["ok"]
+    assert [c for _, c in glue.statements] == ["b"] and glue.cancelled == []
+
+
+def test_falha_no_acompanhamento_depois_do_envio_preserva_o_id(hub):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "AVAILABLE"], output=_saida(),
+                          get_statement_errors=[ThrottlingException("Rate exceeded")])
+    motor = _motor(glue)
+    with pytest.raises(ThrottlingException):
+        hub.run(motor, "a")
+    slot = hub.slot(motor)
+    assert slot.running["id"] == 1 and slot.running["session"] == slot.session_id   # estado remoto desconhecido
+    with pytest.raises(EngineError, match="em andamento"):
+        hub.run(_motor(glue), "b")                    # a query de A ainda roda no Glue
+    assert [c for _, c in glue.statements] == ["a"] and glue.cancelled == []   # sem reenvio nem cancelamento
+    glue.statement_states = ["RUNNING", "CANCELLED"]
+    assert hub.cancel_running(_motor(glue)) is True   # cancelamento explícito continua disponível
+    assert glue.cancelled == [1] and slot.running is None
+
+
+def test_espera_interrompida_pela_tela_mantem_o_rastreio_para_cancelar(hub):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "RUNNING", "AVAILABLE"],
+                          output=_saida())
+    motor = _motor(glue)
+
+    def interrompe(m):
+        if m.startswith("Query:"):
+            raise _Rerun()
+
+    with pytest.raises(_Rerun):
+        hub.run(motor, "a", interrompe)
+    slot = hub.slot(motor)
+    assert slot.running["id"] == 1
+    with pytest.raises(EngineError, match="em andamento"):
+        hub.run(_motor(glue), "b")                    # uma aba nova não prova que a anterior foi abandonada
+    assert glue.cancelled == []
+    glue.statement_states = ["RUNNING", "CANCELLED"]
+    assert hub.cancel_running(motor) is True          # botão Cancelar depois do rerun
+    assert glue.cancelled == [1] and slot.running is None
+    glue.statement_states = ["AVAILABLE"]
+    assert hub.run(motor, "c")["ok"] and [c for _, c in glue.statements] == ["a", "c"]
+
+
+def test_execucao_interrompida_que_ja_terminou_libera_a_sessao(hub):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING"], output=_saida())
+    motor = _motor(glue)
+
+    def interrompe(m):
+        if m.startswith("Query:"):
+            raise _Rerun()
+
+    with pytest.raises(_Rerun):
+        hub.run(motor, "a", interrompe)
+    glue.statement_states = ["AVAILABLE"]             # a query terminou enquanto ninguém acompanhava
+    assert hub.run(_motor(glue), "b")["ok"]
+    assert [c for _, c in glue.statements] == ["a", "b"] and glue.cancelled == []
+    assert hub.slot(motor).running is None
+
+
+def test_execucao_interrompida_cuja_sessao_caiu_nao_trava_a_proxima(hub):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING"], output=_saida())
+    motor = _motor(glue)
+
+    def interrompe(m):
+        if m.startswith("Query:"):
+            raise _Rerun()
+
+    with pytest.raises(_Rerun):
+        hub.run(motor, "a", interrompe)
+    glue.get_statement_errors = [IllegalSessionStateException("Session stopped")]
+    _envelhece(hub, motor)
+    glue.session_states = ["TIMEOUT", "READY"]
+    glue.statement_states = ["AVAILABLE"]
+    assert hub.run(_motor(glue), "b")["ok"]          # a sessão antiga caiu: cria outra e roda
+    assert len(glue.created) == 2 and glue.cancelled == []
+
+
+def test_cancelar_enquanto_a_query_esta_sendo_enviada(hub):
+    glue = FakeGlueClient(session_states=["READY"], statement_states=["RUNNING", "CANCELLED"], output=_saida())
+    enviar = glue.run_statement
+    pedidos = []
+
+    def run_statement_lento(SessionId, Code):
+        pedidos.append(hub.cancel_running(_motor(glue)))   # Cancelar antes de o Glue devolver o ID
+        return enviar(SessionId, Code)
+
+    glue.run_statement = run_statement_lento
+    motor = _motor(glue)
+    res = hub.run(motor, "a")
+    assert pedidos == [True] and glue.cancelled == [1] and not res["ok"]
+    assert hub.slot(motor).running is None
 
 
 # --------------------------------------------------------------------------- sessão anterior (app reiniciado)

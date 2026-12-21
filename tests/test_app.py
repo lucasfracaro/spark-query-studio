@@ -342,6 +342,28 @@ def test_sessao_do_app_vale_para_outra_aba(novo_app, monkeypatch):
     assert any("Encerra sozinha" in c.value for c in at.caption) or slot.expected_end() is None
 
 
+def test_sessao_ocupada_avisa_e_mantem_o_cancelar(app, monkeypatch):
+    import session_hub
+    cancelamentos = []
+
+    def run_ocupada(*a, **k):
+        raise session_hub.ExecutionInProgress("Já há uma consulta em andamento nesta sessão.")
+
+    monkeypatch.setattr(session_hub.HUB, "run", run_ocupada)
+    monkeypatch.setattr(session_hub.HUB, "cancel_running", lambda engine: cancelamentos.append(engine) or True)
+    app.session_state["engine_kind"] = "glue"
+    app.run()
+    app.text_area[0].set_value("SELECT 1 AS id")
+    _botao(app, "Executar").click().run()
+    assert not app.exception, app.exception
+    assert any("em andamento" in e.value for e in app.error)
+    assert cancelamentos == []                       # nada é cancelado sem pedir
+    _botao(app, "Cancelar execução").click().run()   # o botão continua na tela
+    assert not app.exception, app.exception
+    assert len(cancelamentos) == 1
+    assert any("cancelada" in e.value for e in app.error)
+
+
 def test_limpar_cache_da_sessao(app, monkeypatch):
     chamadas = _motor_falso(monkeypatch)
     app.session_state["engine_kind"] = "local"

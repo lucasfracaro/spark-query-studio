@@ -81,6 +81,7 @@ database_padrao = "workspace_db"   # USE de cada execução e database do DDL; "
 A sessão do Glue é a parte cara: leva de 30 a 90 s para subir e cobra enquanto está ativa. Por isso ela é criada **uma vez** e reaproveitada:
 
 - A sessão pertence ao app, não à aba do navegador: recarregar a página ou abrir outra aba continua usando a mesma.
+- **Uma query por vez em cada sessão.** Se outra aba (ou uma execução que a tela interrompeu) ainda tem uma query rodando, a nova execução avisa que a sessão está ocupada: nada é enviado e nada é cancelado sem você pedir. **⏹️ Cancelar execução** interrompe a query em andamento.
 - **Antes de cada execução, o status é conferido.** Se a sessão caiu (tempo sem uso, erro), outra é criada na hora. Se ela cair entre a conferência e o envio da query, a AWS recusa o envio e a ferramenta cria outra sessão e reenvia; uma query que chegou a rodar nunca é reenviada.
 - Se o app foi reiniciado e você tem uma sessão criada antes **com a mesma configuração**, ela é reaproveitada em vez de pagar outra. Sessões com outra configuração aparecem na barra lateral com **♻️ Reaproveitar** ou **⏹️ Encerrar**.
 - **▶️ Iniciar sessão agora** sobe a sessão em segundo plano: dá para continuar montando a query enquanto isso. Com `iniciar_ao_abrir = true`, isso acontece sozinho quando o app abre.

@@ -9,7 +9,7 @@ import streamlit as st
 import column_errors
 from code_builder import build_spark_code, split_statements, validate_orchestration
 from engines import EngineError
-from session_hub import HUB
+from session_hub import HUB, ExecutionInProgress
 from sql_refs import check_query_against_orchestration, find_write_statements
 from ui import s3_queries as ui_s3
 from ui import style
@@ -151,6 +151,7 @@ def _executar(engine, orch, ref_check, escritas, leitor: str):
     botao_cancelar = st.empty()
     if ss.engine_kind == "glue":
         botao_cancelar.button("⏹️ Cancelar execução", key="cancelar_execucao")
+    ocupada = False
     with st.status("Preparando…", expanded=False) as box:
         try:
             res = HUB.run(engine, code, lambda m: box.update(label=m), fingerprint=fingerprint())
@@ -166,6 +167,13 @@ def _executar(engine, orch, ref_check, escritas, leitor: str):
             ss.result = res
             box.update(label=("Concluído" if res.get("ok") else "Erro na query") + f" em {res['total']}s",
                        state="complete" if res.get("ok") else "error")
+        except ExecutionInProgress as e:
+            # outra consulta está rodando nesta sessão: nada foi enviado nem cancelado. O botão Cancelar
+            # continua na tela para quem quiser interromper a consulta em andamento.
+            ocupada = True
+            box.update(label="Sessão ocupada", state="error")
+            ss.result = {"ok": False, "error": str(e), "traceback": "", "log": [],
+                         "warnings": list(ref_check.warnings)}
         except EngineError as e:
             box.update(label="Falha", state="error")
             ss.result = {"ok": False, "error": str(e), "traceback": "", "log": [],
@@ -174,7 +182,8 @@ def _executar(engine, orch, ref_check, escritas, leitor: str):
             box.update(label="Falha", state="error")
             ss.result = {"ok": False, "error": f"{type(e).__name__}: {e}", "traceback": "", "log": [],
                          "warnings": list(ref_check.warnings)}
-    botao_cancelar.empty()
+    if not ocupada:
+        botao_cancelar.empty()
 
 
 def _catalogo_do_usuario(orch) -> dict | None:
