@@ -298,6 +298,46 @@ def test_cancelar_enquanto_a_query_esta_sendo_enviada(hub):
     assert hub.slot(motor).running is None
 
 
+class _MotorLocal:
+    """Spark local simulado: roda no próprio processo. ao_rodar simula outra aba chegando no meio."""
+    kind = "local"
+
+    def __init__(self, ao_rodar=None, falha=None):
+        self.ao_rodar, self.falha, self.rodou, self.session_id = ao_rodar, falha, [], "local"
+
+    def ensure_session(self, on_status=lambda m: None):
+        return "local"
+
+    def run(self, code, on_status=lambda m: None, **_):
+        self.rodou.append(code)
+        if self.ao_rodar:
+            chegada, self.ao_rodar = self.ao_rodar, None
+            chegada()
+        if self.falha:
+            raise self.falha
+        return {"ok": True, "columns": [], "rows": [], "log": []}
+
+
+def test_spark_local_roda_uma_query_por_vez(hub):
+    # as abas dividem o mesmo processo e as mesmas variáveis do código: a segunda não roda junto
+    b, avisos = _MotorLocal(), []
+
+    def b_chega():
+        with pytest.raises(session_hub.ExecutionInProgress) as e:
+            hub.run(b, "query de B")
+        avisos.append(str(e.value))
+
+    a = _MotorLocal(ao_rodar=b_chega)
+    assert hub.run(a, "query de A")["ok"]
+    assert a.rodou == ["query de A"] and b.rodou == []
+    assert "Spark local" in avisos[0] and "Cancelar" not in avisos[0]       # no local não há o que cancelar
+    assert hub.run(b, "query de B")["ok"] and b.rodou == ["query de B"]     # depois de A, B roda
+    # uma falha (ou a tela interrompendo) também libera: a execução local sempre termina neste processo
+    with pytest.raises(RuntimeError):
+        hub.run(_MotorLocal(falha=RuntimeError("quebrou")), "c")
+    assert hub.slot(b).running is None and hub.run(b, "de novo")["ok"]
+
+
 # --------------------------------------------------------------------------- sessão anterior (app reiniciado)
 def _anterior(sid, inst, status="READY", dono=ARN):
     return {"Id": sid, "Status": status, "CreatedOn": "2026-10-29", "IdleTimeout": 30,

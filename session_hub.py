@@ -13,7 +13,8 @@ continua usando a mesma sessão.
   reaproveitada em vez de pagar outra.
 - A sessão pode ser iniciada em segundo plano: dá para continuar editando a query enquanto ela sobe.
 - Uma query por vez em cada sessão: a execução reserva a sessão antes de enviar. Outra aba que tentar
-  rodar enquanto isso recebe o aviso de sessão ocupada; nada é cancelado sem você pedir.
+  rodar enquanto isso recebe o aviso de sessão ocupada; nada é cancelado sem você pedir. No Spark local
+  também: as abas dividem o mesmo processo e as mesmas variáveis do código.
 """
 from __future__ import annotations
 
@@ -274,16 +275,22 @@ class SessionHub:
         with self._lock:
             atual = slot.running
         if atual is not None and not self._finished(engine, atual):
-            raise ExecutionInProgress(
-                "Já há uma consulta em andamento nesta sessão (em outra aba ou numa execução interrompida). "
-                "Espere ela terminar ou use ⏹️ Cancelar execução.")
+            raise ExecutionInProgress(self._ocupada(engine, "Já há uma consulta em andamento nesta sessão (em "
+                                                            "outra aba ou numa execução interrompida)."))
         with self._lock:
             if slot.running is not atual:              # outra execução reservou enquanto conferíamos
-                raise ExecutionInProgress("Outra consulta acabou de começar nesta sessão. Espere ela terminar "
-                                          "ou use ⏹️ Cancelar execução.")
+                raise ExecutionInProgress(self._ocupada(engine, "Outra consulta acabou de começar nesta sessão."))
             reserva = {"execucao": uuid.uuid4().hex, "session": None, "id": None, "cancel": False}
             slot.running = reserva
         return reserva
+
+    @staticmethod
+    def _ocupada(engine, motivo: str) -> str:
+        if engine.kind == "local":
+            # a consulta local roda neste processo e termina sempre (não há o que cancelar remotamente)
+            return ("Já há uma consulta rodando no Spark local, em outra aba. Espere ela terminar: as duas usariam "
+                    "as mesmas variáveis do código e os resultados poderiam se misturar.")
+        return f"{motivo} Espere ela terminar ou use ⏹️ Cancelar execução."
 
     @staticmethod
     def _finished(engine, atual: dict) -> bool:
@@ -306,9 +313,10 @@ class SessionHub:
     def run(self, engine, code: str, on_status: StatusCallback = lambda m: None,
             fingerprint: str | None = None, should_cancel: Callable[[], bool] = lambda: False) -> dict:
         slot = self.slot(engine)
-        # no Glue a sessão é reservada antes de tudo: uma query em andamento (de outra aba, ou de uma
-        # execução que a tela interrompeu) não é atropelada nem cancelada por esta
-        reserva = self._reserve(engine, slot) if engine.kind == "glue" else None
+        # a sessão é reservada antes de tudo: uma query em andamento (de outra aba, ou de uma execução que a
+        # tela interrompeu) não é atropelada nem cancelada por esta. No Spark local também: duas execuções ao
+        # mesmo tempo dividiriam as variáveis do código (e a reserva local sempre é liberada no fim)
+        reserva = self._reserve(engine, slot)
         enviado = []
 
         def guardar(statement_id: int):
