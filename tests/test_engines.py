@@ -197,6 +197,18 @@ def test_chaves_explicitas_incompletas_falham_antes_do_sdk(boto3_falso, faltando
     assert boto3_falso == []                        # o SDK nem foi chamado: nada de cadeia padrão
 
 
+def test_representacao_da_conta_nao_mostra_as_chaves():
+    conta = AwsAccount(region="sa-east-1", auth_mode="keys", access_key=AK_SINTETICA, secret_key=SK_SINTETICA,
+                       session_token=TOKEN_SINTETICO)
+    for texto in (repr(conta), str(conta), f"{conta}", repr([conta])):
+        assert not any(m in texto for m in (AK_SINTETICA, SK_SINTETICA, TOKEN_SINTETICO)), texto
+        assert "sa-east-1" in texto and "keys" in texto          # o resto continua visível
+    # as chaves continuam valendo: comparação e uso não mudam
+    assert conta == AwsAccount(region="sa-east-1", auth_mode="keys", access_key=AK_SINTETICA,
+                               secret_key=SK_SINTETICA, session_token=TOKEN_SINTETICO)
+    assert conta.key()[-1] == AK_SINTETICA
+
+
 @pytest.mark.parametrize("token", ["", TOKEN_SINTETICO])
 def test_chaves_explicitas_completas(boto3_falso, token):
     AwsAccount(region="sa-east-1", auth_mode="keys", access_key=AK_SINTETICA, secret_key=SK_SINTETICA,
