@@ -148,7 +148,9 @@ def test_run_cancelamento():
 
 
 # --------------------------------------------------------------------------- conta
-def test_boto_session_por_modo(monkeypatch):
+@pytest.fixture
+def boto3_falso(monkeypatch):
+    """boto3.Session trocado por um registro das chamadas: nenhuma identidade real é consultada."""
     chamadas = []
 
     class FakeBoto3:
@@ -158,14 +160,49 @@ def test_boto_session_por_modo(monkeypatch):
             return kw
 
     monkeypatch.setitem(__import__("sys").modules, "boto3", FakeBoto3)
+    return chamadas
+
+
+def test_boto_session_por_modo(boto3_falso):
     AwsAccount(region="us-east-1", auth_mode="profile", profile="dev").boto_session()
     AwsAccount(region="us-east-1", auth_mode="keys", access_key="AK", secret_key="SK").boto_session()
     AwsAccount(region="us-east-1", auth_mode="default").boto_session()
-    AwsAccount(region="us-east-1", auth_mode="keys").boto_session()        # sem chaves: cai na cadeia padrão
+    AwsAccount(region="us-east-1", auth_mode="profile").boto_session()     # perfil em branco: cadeia padrão
 
-    assert chamadas[0] == {"profile_name": "dev", "region_name": "us-east-1"}
-    assert chamadas[1]["aws_access_key_id"] == "AK" and chamadas[1]["aws_session_token"] is None
-    assert chamadas[2] == chamadas[3] == {"region_name": "us-east-1"}
+    assert boto3_falso[0] == {"profile_name": "dev", "region_name": "us-east-1"}
+    assert boto3_falso[1]["aws_access_key_id"] == "AK" and boto3_falso[1]["aws_session_token"] is None
+    assert boto3_falso[2] == boto3_falso[3] == {"region_name": "us-east-1"}
+
+
+# marcadores sintéticos: se algum aparecer numa mensagem, um valor de credencial vazou
+AK_SINTETICA, SK_SINTETICA, TOKEN_SINTETICO = "AKIA-SINTETICA-0001", "secreta-sintetica-0002", "token-sintetico-0003"
+
+
+@pytest.mark.parametrize("faltando, chaves", [
+    (["secret_key"], {"access_key": AK_SINTETICA}),
+    (["secret_key"], {"access_key": AK_SINTETICA, "session_token": TOKEN_SINTETICO}),
+    (["access_key"], {"secret_key": SK_SINTETICA}),
+    (["access_key", "secret_key"], {}),
+])
+def test_chaves_explicitas_incompletas_falham_antes_do_sdk(boto3_falso, faltando, chaves):
+    conta = AwsAccount(region="sa-east-1", auth_mode="keys", **chaves)
+    for chamar in (conta.boto_session, lambda: conta.client("glue")):
+        with pytest.raises(EngineError) as erro:
+            chamar()
+        texto = str(erro.value)
+        assert all(campo in texto for campo in faltando)
+        assert all(campo not in texto for campo in {"access_key", "secret_key"} - set(faltando))
+        assert not any(m in texto for m in (AK_SINTETICA, SK_SINTETICA, TOKEN_SINTETICO))
+        assert "AwsAccount(" not in texto
+    assert boto3_falso == []                        # o SDK nem foi chamado: nada de cadeia padrão
+
+
+@pytest.mark.parametrize("token", ["", TOKEN_SINTETICO])
+def test_chaves_explicitas_completas(boto3_falso, token):
+    AwsAccount(region="sa-east-1", auth_mode="keys", access_key=AK_SINTETICA, secret_key=SK_SINTETICA,
+               session_token=token).boto_session()
+    assert boto3_falso == [{"aws_access_key_id": AK_SINTETICA, "aws_secret_access_key": SK_SINTETICA,
+                            "aws_session_token": token or None, "region_name": "sa-east-1"}]
 
 
 # --------------------------------------------------------------------------- interrupções e sessões órfãs

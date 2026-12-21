@@ -154,10 +154,19 @@ class AwsAccount:
     queries_root: str = ""            # pasta no S3 com as queries salvas (nome_da_tabela.sql), para a busca
 
     def boto_session(self):
+        if self.auth_mode == "keys":
+            # chaves escolhidas e incompletas: erro aqui, antes do SDK. Sem isso o boto3 cairia na cadeia
+            # padrão (variáveis de ambiente, perfil default, role da máquina) e usaria outra identidade.
+            # A mensagem cita só os nomes dos campos, nunca os valores.
+            faltando = [nome for nome, valor in (("access_key", self.access_key), ("secret_key", self.secret_key))
+                        if not valor]
+            if faltando:
+                raise EngineError(f"Autenticação por chaves escolhida, mas falta {' e '.join(faltando)}. "
+                                  "Informe as duas chaves em ⚙️ Configuração (o session_token é opcional).")
         import boto3
         if self.auth_mode == "profile" and self.profile:
             return boto3.Session(profile_name=self.profile, region_name=self.region)
-        if self.auth_mode == "keys" and self.access_key and self.secret_key:
+        if self.auth_mode == "keys":
             return boto3.Session(
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,
