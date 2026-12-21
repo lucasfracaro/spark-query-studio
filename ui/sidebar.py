@@ -16,6 +16,8 @@ from engines import (
     GLUE_WORKER_TYPES,
     InstanceConfig,
     fingerprint_differences,
+    fingerprint_summary,
+    instance_from_fingerprint,
 )
 from session_hub import HUB
 from ui.config_dialog import file_status, lake_formation_help, open_config_dialog
@@ -222,12 +224,24 @@ def _oferta_reaproveitar(engine, slot):
     anteriores = [s for s in (slot.reusable or []) if s.get("Id") != slot.session_id]
     if engine.kind != "glue" or not anteriores:
         return
+    ss = st.session_state
     s0 = anteriores[0]
-    st.info(f"Você tem uma sessão ainda ativa: `{s0['Id']}` ({s0.get('Status')}, {s0.get('fingerprint')}). "
-            "Reaproveitar evita esperar outra subir e pagar pelas duas.")
+    # Reaproveitar uma sessão com outra configuração passa a configuração da tela para a dela: as execuções
+    # conferem a configuração pedida com a da sessão, e sem isso ela ficaria bloqueada logo depois de escolhida
+    nova = instance_from_fingerprint(ss.instance, s0.get("fingerprint") or "")
+    if nova is not None and not settings_store.MIN_WORKERS <= nova.num_workers <= settings_store.MAX_WORKERS:
+        nova = None
+    muda = nova is not None and nova.fingerprint() != ss.instance.fingerprint()
+    st.info(f"Você tem uma sessão ainda ativa: `{s0['Id']}` ({s0.get('Status')}, "
+            f"{fingerprint_summary(s0.get('fingerprint') or '')}). "
+            "Reaproveitar evita esperar outra subir e pagar pelas duas."
+            + (" A configuração da barra lateral passa a ser a dela." if muda else ""))
     r1, r2 = st.columns(2)
     if r1.button("♻️ Reaproveitar", width="stretch"):
         HUB.adopt(engine, s0)
+        if muda:
+            apply_config(instance=nova)
+            ss.pop("args_editor", None)     # o editor dos argumentos extras volta a partir dos dela
         st.rerun()
     if r2.button("⏹️ Encerrar", width="stretch", key="encerrar_anterior"):
         try:

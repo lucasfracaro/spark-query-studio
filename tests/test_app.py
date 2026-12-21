@@ -322,12 +322,27 @@ def test_oferece_reaproveitar_sessao_anterior(app, monkeypatch):
     app.session_state["engine_kind"] = "glue"
     app.run()
     assert any("sqs-abc" in i.value for i in app.info)
+    assert any("A configuração da barra lateral passa a ser a dela" in i.value for i in app.info)
     _botao(app, "Reaproveitar").click().run()
     assert not app.exception, app.exception
     assert slot.session_id == "sqs-abc"
     assert any("sqs-abc" in s.value for s in app.success)
-    # a sessão foi criada com outra configuração: avisa que precisa encerrar para aplicar a atual
-    assert any("8 x G.2X" in w.value for w in app.warning)
+    # a sessão tinha outra configuração: a da tela passa a ser a dela, e as execuções não ficam bloqueadas
+    assert app.session_state["instance"].fingerprint() == "8 x G.2X · Glue 4.0"
+    assert not any("outra configuração" in w.value for w in app.warning)
+    assert next(s for s in app.selectbox if s.label == "Versão do Glue").value == "4.0"
+
+
+def test_oferta_de_reaproveitar_nao_mostra_os_argumentos_extras(app, monkeypatch):
+    import engines
+    monkeypatch.setattr(engines.GlueSessionEngine, "session_status", lambda self, *a: "READY")
+    slot = _slot_glue_padrao()
+    fp = engines.InstanceConfig(glue_version="5.0", extra_args={"--conf": "senha=VALOR_SINTETICO"}).fingerprint()
+    slot.reusable = [{"Id": "sqs-xyz", "Status": "READY", "fingerprint": fp, "IdleTimeout": 30}]
+    app.session_state["engine_kind"] = "glue"
+    app.run()
+    oferta = next(i.value for i in app.info if "sqs-xyz" in i.value)
+    assert "com argumentos extras" in oferta and "VALOR_SINTETICO" not in oferta
 
 
 def test_sessao_do_app_vale_para_outra_aba(novo_app, monkeypatch):
