@@ -15,6 +15,7 @@ from engines import (
     GLUE_VERSIONS,
     GLUE_WORKER_TYPES,
     InstanceConfig,
+    fingerprint_differences,
 )
 from session_hub import HUB
 from ui.config_dialog import file_status, lake_formation_help, open_config_dialog
@@ -175,8 +176,10 @@ def _painel_sessao(engine):
             if slot.adopted and slot.adopted == slot.session_id:
                 st.caption("♻️ Sessão criada antes, com a mesma configuração, reaproveitada.")
             if slot.fingerprint and slot.fingerprint != fingerprint():
-                st.warning(f"A sessão ativa foi criada com **{slot.fingerprint}**. "
-                           "Encerre para aplicar a nova configuração.")
+                # só os campos que mudaram: a configuração completa pode ter argumentos extras sensíveis
+                diferencas = "; ".join(fingerprint_differences(slot.fingerprint, fingerprint()))
+                st.warning(f"A sessão ativa foi criada com outra configuração ({diferencas}). As execuções ficam "
+                           "bloqueadas até você encerrar a sessão (⏹️ Encerrar) ou voltar a configuração.")
         _botoes(engine, status)
     elif engine.kind == "glue" and slot.session_id:
         st.info(f"Sessão `{slot.session_id}` iniciando ({status}). Ela será usada na próxima execução.")

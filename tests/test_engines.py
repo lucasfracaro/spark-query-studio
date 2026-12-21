@@ -391,3 +391,22 @@ def test_query_rapida_e_conferida_logo():
     engines.time.sleep = esperas.append            # o fixture sem_espera devolve o original depois
     eng.run("x")
     assert esperas and esperas[0] <= 0.25           # antes: 3 s fixos entre as consultas
+
+
+# --------------------------------------------------------------------------- diferenças de configuração (QA-02)
+def test_diferencas_de_configuracao_por_campo():
+    from engines import fingerprint_differences
+    a = InstanceConfig(glue_version="5.0", num_workers=2, lake_formation=True).fingerprint()
+    b = InstanceConfig(glue_version="4.0", num_workers=4).fingerprint()
+    dif = " | ".join(fingerprint_differences(a, b))
+    assert "versão do Glue: 5.0 na sessão, 4.0 pedida" in dif
+    assert "workers: 2 x G.1X na sessão, 4 x G.1X pedidos" in dif
+    assert "Lake Formation" in dif
+
+
+def test_diferencas_nao_mostram_os_argumentos_extras():
+    from engines import fingerprint_differences
+    a = InstanceConfig(extra_args={"--conf": "spark.x.secret=SEGREDO"}).fingerprint()
+    dif = fingerprint_differences(a, InstanceConfig().fingerprint())
+    assert dif == ["argumentos extras diferentes"] and "SEGREDO" not in str(dif)
+    assert fingerprint_differences(a, a) == []

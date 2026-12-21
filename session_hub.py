@@ -24,7 +24,13 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from engines import ACTIVE_STATEMENT_STATES, TERMINAL_SESSION_STATES, EngineError, poll_intervals
+from engines import (
+    ACTIVE_STATEMENT_STATES,
+    TERMINAL_SESSION_STATES,
+    EngineError,
+    fingerprint_differences,
+    poll_intervals,
+)
 
 StatusCallback = Callable[[str], None]
 
@@ -39,6 +45,14 @@ UNFINISHED_STATEMENT_STATES = ACTIVE_STATEMENT_STATES | {"CANCELLING"}
 
 class ExecutionInProgress(EngineError):
     """A sessão já tem uma query em andamento (de outra aba ou de uma execução interrompida pela tela)."""
+
+
+class SessionConfigMismatch(EngineError):
+    """A sessão ativa foi criada com outra configuração (ou não dá para confirmar com qual)."""
+
+
+HOW_TO_SWITCH = ("Para usar a configuração atual, encerre a sessão em ⏹️ Encerrar (barra lateral) e execute de novo; "
+                 "para continuar nesta sessão, volte a configuração para a dela.")
 
 
 @dataclass
@@ -136,16 +150,33 @@ class SessionHub:
         finally:
             slot.lock.release()
 
+    @staticmethod
+    def _check_config(slot: Slot, fingerprint: str | None):
+        """A sessão ativa só serve se foi criada com a configuração pedida. Nada é encerrado nem criado
+        aqui: a troca de sessão fica com você, porque a sessão ativa está sendo cobrada."""
+        if not fingerprint or slot.fingerprint == fingerprint:
+            return
+        if not slot.fingerprint:
+            raise SessionConfigMismatch(
+                f"Query não enviada: não dá para confirmar com que configuração a sessão ativa "
+                f"`{slot.session_id}` foi criada. {HOW_TO_SWITCH}")
+        diferencas = "; ".join(fingerprint_differences(slot.fingerprint, fingerprint))
+        raise SessionConfigMismatch(f"Query não enviada: a sessão ativa `{slot.session_id}` tem outra configuração "
+                                    f"({diferencas}). {HOW_TO_SWITCH}")
+
     def _ensure_locked(self, engine, slot: Slot, on_status: StatusCallback, fingerprint: str | None) -> str:
         if slot.session_id:
             engine.session_id = slot.session_id
             if slot.status == "READY" and time.time() - slot.checked_at < FRESH_S:
+                self._check_config(slot, fingerprint)
                 return slot.session_id
             status = engine.session_status()
             self._mark(slot, status)
             if status == "READY":
+                self._check_config(slot, fingerprint)
                 return slot.session_id
             if slot.session_id:                                  # ainda subindo
+                self._check_config(slot, fingerprint)
                 on_status(f"Sessão {slot.session_id} ainda está iniciando…")
                 engine.wait_ready(on_status)
                 self._mark(slot, "READY")

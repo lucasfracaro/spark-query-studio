@@ -133,6 +133,39 @@ def session_fingerprint(session: dict) -> str:
     return f"{session.get('NumberOfWorkers')} x {session.get('WorkerType')} · Glue {session.get('GlueVersion')}"
 
 
+def _fingerprint_fields(fingerprint: str) -> dict:
+    """Separa os campos de uma configuração ("2 x G.1X · Glue 5.0 · Lake Formation · extras")."""
+    partes = (fingerprint or "").split(" · ")
+    campos = {"workers": partes[0], "glue": "", "lake_formation": False}
+    resto = partes[1:]
+    if resto and resto[0].startswith("Glue "):
+        campos["glue"] = resto.pop(0)[len("Glue "):]
+    if resto and resto[0] == "Lake Formation":
+        campos["lake_formation"] = resto.pop(0) == "Lake Formation"
+    campos["extras"] = " · ".join(resto)
+    return campos
+
+
+def fingerprint_differences(active: str, requested: str) -> list[str]:
+    """O que difere entre a configuração de uma sessão e a pedida, campo a campo, para mostrar na tela.
+    Os argumentos extras nunca aparecem: podem ter valores sensíveis (só se diz que são diferentes)."""
+    if active == requested:
+        return []
+    a, b = _fingerprint_fields(active), _fingerprint_fields(requested)
+    diferencas = []
+    if a["glue"] != b["glue"]:
+        diferencas.append(f"versão do Glue: {a['glue'] or '?'} na sessão, {b['glue'] or '?'} pedida")
+    if a["workers"] != b["workers"]:
+        diferencas.append(f"workers: {a['workers'] or '?'} na sessão, {b['workers'] or '?'} pedidos")
+    if a["lake_formation"] != b["lake_formation"]:
+        ligado = {True: "ligado", False: "desligado"}
+        diferencas.append(f"Lake Formation: {ligado[a['lake_formation']]} na sessão, "
+                          f"{ligado[b['lake_formation']]} pedido")
+    if a["extras"] != b["extras"]:
+        diferencas.append("argumentos extras diferentes")
+    return diferencas or ["configuração diferente"]
+
+
 def add_spark_conf(args: dict[str, str], conf: dict[str, str]) -> dict[str, str]:
     """Junta configurações Spark ao argumento --conf do Glue, que leva várias no formato
     "a=1 --conf b=2", preservando o que já estava lá."""
