@@ -460,3 +460,64 @@ def test_horario_previsto_de_encerramento(hub, monkeypatch):
     monkeypatch.setattr(session_hub.time, "time", lambda: 1_000.0)
     hub.run(motor, "a")
     assert hub.slot(motor).expected_end() == 1_000.0 + 30 * 60
+
+
+# --------------------------------------------------------------------------- configuração da sessão ativa (QA-02)
+FP_50 = InstanceConfig(glue_version="5.0").fingerprint()
+FP_40 = InstanceConfig(glue_version="4.0").fingerprint()
+
+
+def _sessao_ativa_50(hub, glue, caminho):
+    """Sessão Glue 5.0 já registrada no hub, em cada um dos três caminhos do _ensure_locked."""
+    motor = _motor(glue, InstanceConfig(glue_version="5.0"))
+    status = "PROVISIONING" if caminho == "provisionando" else "READY"
+    hub.adopt(motor, {"Id": "sqs-glue50", "Status": status, "fingerprint": FP_50, "IdleTimeout": 30})
+    if caminho == "status_reconsultado":
+        _envelhece(hub, motor)
+        glue.session_states = ["READY"]
+    elif caminho == "provisionando":
+        glue.session_states = ["PROVISIONING", "READY"]
+    return hub.slot(motor)
+
+
+CAMINHOS = ["cache_ready_recente", "status_reconsultado", "provisionando"]
+
+
+@pytest.mark.parametrize("caminho", CAMINHOS)
+def test_mesma_configuracao_reaproveita_a_sessao(hub, caminho):
+    glue = FakeGlueClient(output=_saida())
+    slot = _sessao_ativa_50(hub, glue, caminho)
+    motor = _motor(glue, InstanceConfig(glue_version="5.0"))
+    assert hub.run(motor, "a", fingerprint=FP_50)["ok"]
+    assert glue.created == [] and glue.statements == [("sqs-glue50", "a")] and slot.session_id == "sqs-glue50"
+
+
+@pytest.mark.parametrize("caminho", CAMINHOS)
+def test_configuracao_diferente_nao_roda_na_sessao_ativa(hub, caminho):
+    glue = FakeGlueClient(output=_saida())
+    slot = _sessao_ativa_50(hub, glue, caminho)
+    motor = _motor(glue, InstanceConfig(glue_version="4.0"))
+    with pytest.raises(EngineError, match="versão do Glue") as erro:
+        hub.run(motor, "a", fingerprint=FP_40)
+    assert "5.0" in str(erro.value) and "4.0" in str(erro.value)
+    assert glue.statements == [] and glue.created == [] and glue.stopped == []   # nada enviado, criado ou parado
+    assert slot.session_id == "sqs-glue50" and slot.running is None               # a sessão é preservada
+
+
+def test_sessao_sem_configuracao_conhecida_nao_e_tratada_como_compativel(hub):
+    glue = FakeGlueClient(session_states=["READY"], output=_saida())
+    motor = _motor(glue)
+    hub.adopt(motor, {"Id": "sqs-desconhecida", "Status": "READY", "IdleTimeout": 30})
+    with pytest.raises(EngineError, match="confirmar"):
+        hub.run(motor, "a", fingerprint=FP_50)
+    assert glue.statements == [] and glue.created == [] and glue.stopped == []
+
+
+def test_divergencia_nao_mostra_os_argumentos_extras(hub):
+    glue = FakeGlueClient(session_states=["READY"], output=_saida())
+    motor = _motor(glue)
+    com_extra = InstanceConfig(glue_version="5.0", extra_args={"--conf": "spark.x.token=SEGREDO"}).fingerprint()
+    hub.adopt(motor, {"Id": "sqs-extra", "Status": "READY", "fingerprint": com_extra, "IdleTimeout": 30})
+    with pytest.raises(EngineError) as erro:
+        hub.run(motor, "a", fingerprint=FP_50)
+    assert "argumentos extras" in str(erro.value) and "SEGREDO" not in str(erro.value)

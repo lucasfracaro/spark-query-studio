@@ -322,12 +322,27 @@ def test_oferece_reaproveitar_sessao_anterior(app, monkeypatch):
     app.session_state["engine_kind"] = "glue"
     app.run()
     assert any("sqs-abc" in i.value for i in app.info)
+    assert any("A configuração da barra lateral passa a ser a dela" in i.value for i in app.info)
     _botao(app, "Reaproveitar").click().run()
     assert not app.exception, app.exception
     assert slot.session_id == "sqs-abc"
     assert any("sqs-abc" in s.value for s in app.success)
-    # a sessão foi criada com outra configuração: avisa que precisa encerrar para aplicar a atual
-    assert any("8 x G.2X" in w.value for w in app.warning)
+    # a sessão tinha outra configuração: a da tela passa a ser a dela, e as execuções não ficam bloqueadas
+    assert app.session_state["instance"].fingerprint() == "8 x G.2X · Glue 4.0"
+    assert not any("outra configuração" in w.value for w in app.warning)
+    assert next(s for s in app.selectbox if s.label == "Versão do Glue").value == "4.0"
+
+
+def test_oferta_de_reaproveitar_nao_mostra_os_argumentos_extras(app, monkeypatch):
+    import engines
+    monkeypatch.setattr(engines.GlueSessionEngine, "session_status", lambda self, *a: "READY")
+    slot = _slot_glue_padrao()
+    fp = engines.InstanceConfig(glue_version="5.0", extra_args={"--conf": "senha=VALOR_SINTETICO"}).fingerprint()
+    slot.reusable = [{"Id": "sqs-xyz", "Status": "READY", "fingerprint": fp, "IdleTimeout": 30}]
+    app.session_state["engine_kind"] = "glue"
+    app.run()
+    oferta = next(i.value for i in app.info if "sqs-xyz" in i.value)
+    assert "com argumentos extras" in oferta and "VALOR_SINTETICO" not in oferta
 
 
 def test_sessao_do_app_vale_para_outra_aba(novo_app, monkeypatch):
@@ -362,6 +377,31 @@ def test_sessao_ocupada_avisa_e_mantem_o_cancelar(app, monkeypatch):
     assert not app.exception, app.exception
     assert len(cancelamentos) == 1
     assert any("cancelada" in e.value for e in app.error)
+
+
+def test_configuracao_diferente_da_sessao_impede_a_execucao(app, monkeypatch):
+    import engines
+    monkeypatch.setattr(engines.GlueSessionEngine, "session_status", lambda self, *a: "READY")
+    monkeypatch.setattr(engines.GlueSessionEngine, "run",
+                        lambda self, *a, **k: pytest.fail("a query não pode ser enviada"))
+    slot = _slot_glue_padrao()
+    com_extra = engines.InstanceConfig(glue_version="5.0", extra_args={"--conf": "spark.x.token=SEGREDO"})
+    slot.session_id, slot.status, slot.fingerprint = "sqs-glue50", "READY", com_extra.fingerprint()
+    app.session_state["engine_kind"] = "glue"
+    app.run()
+    next(s for s in app.selectbox if s.label == "Versão do Glue").set_value("4.0").run()
+    app.text_area[0].set_value("SELECT 1 AS id")
+    _botao(app, "Executar").click().run()
+    assert not app.exception, app.exception
+    erros = " ".join(e.value for e in app.error)
+    assert "Query não enviada" in erros and "versão do Glue: 5.0 na sessão, 4.0 pedida" in erros
+    detalhe = " ".join(c.value for c in app.code)
+    assert "⏹️ Encerrar" in detalhe                          # orienta a troca explícita
+    assert app.session_state["result"]["ok"] is False      # impedimento, não validação bem-sucedida
+    assert slot.session_id == "sqs-glue50"                  # a sessão ativa continua
+    avisos = " ".join(w.value for w in app.warning)
+    assert "versão do Glue" in avisos
+    assert "SEGREDO" not in erros + avisos + detalhe        # o fingerprint bruto não aparece
 
 
 def test_limpar_cache_da_sessao(app, monkeypatch):

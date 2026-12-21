@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import redirect_stdout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from code_builder import parse_result
 
@@ -131,6 +131,68 @@ def session_fingerprint(session: dict) -> str:
         return descricao[len(prefixo):]
     # sessões criadas antes de a configuração ir na descrição
     return f"{session.get('NumberOfWorkers')} x {session.get('WorkerType')} · Glue {session.get('GlueVersion')}"
+
+
+def _fingerprint_fields(fingerprint: str) -> dict:
+    """Separa os campos de uma configuração ("2 x G.1X · Glue 5.0 · Lake Formation · extras")."""
+    partes = (fingerprint or "").split(" · ")
+    campos = {"workers": partes[0], "glue": "", "lake_formation": False}
+    resto = partes[1:]
+    if resto and resto[0].startswith("Glue "):
+        campos["glue"] = resto.pop(0)[len("Glue "):]
+    if resto and resto[0] == "Lake Formation":
+        campos["lake_formation"] = resto.pop(0) == "Lake Formation"
+    campos["extras"] = " · ".join(resto)
+    return campos
+
+
+def fingerprint_differences(active: str, requested: str) -> list[str]:
+    """O que difere entre a configuração de uma sessão e a pedida, campo a campo, para mostrar na tela.
+    Os argumentos extras nunca aparecem: podem ter valores sensíveis (só se diz que são diferentes)."""
+    if active == requested:
+        return []
+    a, b = _fingerprint_fields(active), _fingerprint_fields(requested)
+    diferencas = []
+    if a["glue"] != b["glue"]:
+        diferencas.append(f"versão do Glue: {a['glue'] or '?'} na sessão, {b['glue'] or '?'} pedida")
+    if a["workers"] != b["workers"]:
+        diferencas.append(f"workers: {a['workers'] or '?'} na sessão, {b['workers'] or '?'} pedidos")
+    if a["lake_formation"] != b["lake_formation"]:
+        ligado = {True: "ligado", False: "desligado"}
+        diferencas.append(f"Lake Formation: {ligado[a['lake_formation']]} na sessão, "
+                          f"{ligado[b['lake_formation']]} pedido")
+    if a["extras"] != b["extras"]:
+        diferencas.append("argumentos extras diferentes")
+    return diferencas or ["configuração diferente"]
+
+
+def fingerprint_summary(fingerprint: str) -> str:
+    """A configuração para mostrar na tela, sem os valores dos argumentos extras (podem ser sensíveis)."""
+    campos = _fingerprint_fields(fingerprint)
+    partes = [campos["workers"]] + ([f"Glue {campos['glue']}"] if campos["glue"] else [])
+    partes += ["Lake Formation"] if campos["lake_formation"] else []
+    return " · ".join(partes + (["com argumentos extras"] if campos["extras"] else []))
+
+
+def instance_from_fingerprint(base: InstanceConfig, fingerprint: str) -> InstanceConfig | None:
+    """A configuração da tela (base) com a versão, os workers, o Lake Formation e os argumentos extras de
+    uma sessão: para passar a usar uma sessão criada com outra configuração. None se não der para
+    reconstruir exatamente a configuração dela (a conferência é refazer o fingerprint)."""
+    campos = _fingerprint_fields(fingerprint)
+    quantos, _, tipo = campos["workers"].partition(" x ")
+    if not quantos.isdigit() or tipo not in GLUE_WORKER_TYPES or campos["glue"] not in GLUE_VERSIONS:
+        return None
+    extras = {}
+    for item in filter(None, campos["extras"].split(";")):
+        chave, igual, valor = item.partition("=")
+        if not igual:
+            return None
+        extras[chave] = valor
+    nova = replace(base, num_workers=int(quantos), worker_type=tipo, glue_version=campos["glue"],
+                   extra_args=extras, lake_formation=campos["lake_formation"])
+    if lake_formation_mode(replace(nova, lake_formation=True)) != "fta":
+        nova.lake_formation = base.lake_formation      # no Glue 4.0 ele não muda a sessão, só a leitura
+    return nova if nova.fingerprint() == fingerprint else None
 
 
 def add_spark_conf(args: dict[str, str], conf: dict[str, str]) -> dict[str, str]:

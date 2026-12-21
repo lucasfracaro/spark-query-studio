@@ -9,7 +9,7 @@ import streamlit as st
 import column_errors
 from code_builder import build_spark_code, split_statements, validate_orchestration
 from engines import EngineError
-from session_hub import HUB, ExecutionInProgress
+from session_hub import HUB, ExecutionInProgress, SessionConfigMismatch
 from sql_refs import check_query_against_orchestration, find_write_statements
 from ui import s3_queries as ui_s3
 from ui import style
@@ -172,6 +172,11 @@ def _executar(engine, orch, ref_check, escritas, leitor: str):
             # continua na tela para quem quiser interromper a consulta em andamento.
             ocupada = True
             box.update(label="Sessão ocupada", state="error")
+            ss.result = {"ok": False, "error": str(e), "traceback": "", "log": [],
+                         "warnings": list(ref_check.warnings)}
+        except SessionConfigMismatch as e:
+            # a sessão ativa não tem a configuração pedida: a query não rodou (não é uma validação ok)
+            box.update(label="Não executada: a sessão ativa tem outra configuração", state="error")
             ss.result = {"ok": False, "error": str(e), "traceback": "", "log": [],
                          "warnings": list(ref_check.warnings)}
         except EngineError as e:

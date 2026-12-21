@@ -391,3 +391,53 @@ def test_query_rapida_e_conferida_logo():
     engines.time.sleep = esperas.append            # o fixture sem_espera devolve o original depois
     eng.run("x")
     assert esperas and esperas[0] <= 0.25           # antes: 3 s fixos entre as consultas
+
+
+# --------------------------------------------------------------------------- diferenças de configuração (QA-02)
+def test_diferencas_de_configuracao_por_campo():
+    from engines import fingerprint_differences
+    a = InstanceConfig(glue_version="5.0", num_workers=2, lake_formation=True).fingerprint()
+    b = InstanceConfig(glue_version="4.0", num_workers=4).fingerprint()
+    dif = " | ".join(fingerprint_differences(a, b))
+    assert "versão do Glue: 5.0 na sessão, 4.0 pedida" in dif
+    assert "workers: 2 x G.1X na sessão, 4 x G.1X pedidos" in dif
+    assert "Lake Formation" in dif
+
+
+def test_diferencas_nao_mostram_os_argumentos_extras():
+    from engines import fingerprint_differences
+    a = InstanceConfig(extra_args={"--conf": "spark.x.secret=SEGREDO"}).fingerprint()
+    dif = fingerprint_differences(a, InstanceConfig().fingerprint())
+    assert dif == ["argumentos extras diferentes"] and "SEGREDO" not in str(dif)
+    assert fingerprint_differences(a, a) == []
+
+
+@pytest.mark.parametrize("sessao", [
+    InstanceConfig(glue_version="4.0", num_workers=8, worker_type="G.2X"),
+    InstanceConfig(glue_version="5.0", lake_formation=True, extra_args={"--conf": "a=1 --conf b=2", "--x": ""}),
+    InstanceConfig(glue_version="5.0", num_workers=3),
+])
+def test_configuracao_de_uma_sessao_reaproveitada(sessao):
+    # Reaproveitar uma sessão com outra configuração: a da tela passa a ser a dela (o fingerprint bate)
+    from engines import instance_from_fingerprint
+    base = InstanceConfig(glue_version="5.0", lake_formation=True, idle_timeout_min=45, default_database="db")
+    nova = instance_from_fingerprint(base, sessao.fingerprint())
+    assert nova is not None and nova.fingerprint() == sessao.fingerprint()
+    assert (nova.idle_timeout_min, nova.default_database) == (45, "db")        # o resto da tela continua
+    assert base.glue_version == "5.0" and base.num_workers == 2                # a original não muda
+    if sessao.glue_version == "4.0":
+        assert nova.lake_formation is True       # no Glue 4.0 o Lake Formation não muda a sessão: fica o da tela
+
+
+@pytest.mark.parametrize("fingerprint", ["", "x", "2 x G.9X · Glue 5.0", "2 x G.1X · Glue 9.9",
+                                         "dois x G.1X · Glue 5.0", "2 x G.1X · Glue 5.0 · sem_igual"])
+def test_configuracao_que_nao_da_para_reconstruir(fingerprint):
+    from engines import instance_from_fingerprint
+    assert instance_from_fingerprint(InstanceConfig(), fingerprint) is None
+
+
+def test_resumo_da_configuracao_sem_os_argumentos_extras():
+    from engines import fingerprint_summary
+    fp = InstanceConfig(glue_version="5.0", lake_formation=True, extra_args={"--conf": "senha=SEGREDO"}).fingerprint()
+    assert fingerprint_summary(fp) == "2 x G.1X · Glue 5.0 · Lake Formation · com argumentos extras"
+    assert fingerprint_summary("8 x G.2X · Glue 4.0") == "8 x G.2X · Glue 4.0"
