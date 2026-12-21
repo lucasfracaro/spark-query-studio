@@ -147,6 +147,63 @@ def test_run_cancelamento():
     assert glue.cancelled and res["ok"] is False
 
 
+# --------------------------------------------------------------------------- no máximo um cancelamento aceito (QA-04)
+class ThrottlingException(Exception):
+    pass
+
+
+@pytest.mark.parametrize("estados, chamadas", [
+    (["RUNNING", "CANCELLING", "CANCELLING", "CANCELLED"], 1),
+    (["RUNNING", "RUNNING", "CANCELLED"], 1),        # o Glue demora a atualizar o estado depois do pedido
+    (["CANCELLING", "CANCELLED"], 0),                # já estava sendo cancelado: só acompanha
+])
+def test_cancelamento_enviado_uma_vez_por_statement(estados, chamadas):
+    glue = FakeGlueClient(statement_states=estados)
+    res = _engine_pronto(glue).run("x", should_cancel=lambda: True)
+    assert glue.cancelled == [1] * chamadas            # destino: o statement desta execução
+    assert res["ok"] is False and res["error"] == "Statement terminou como CANCELLED"
+
+
+def test_falha_ao_pedir_cancelamento_nao_vira_confirmacao():
+    glue = FakeGlueClient(statement_states=["RUNNING", "RUNNING", "AVAILABLE"],
+                          output=_saida({"ok": True, "columns": [], "rows": [], "log": []}))
+    tentativas = []
+
+    def cancel_falha(SessionId, Id):
+        tentativas.append(Id)
+        raise ThrottlingException("Rate exceeded")
+
+    glue.cancel_statement = cancel_falha
+    avisos = []
+    res = _engine_pronto(glue).run("x", avisos.append, should_cancel=lambda: True)
+    assert res["ok"] is True                           # terminou de verdade: nada de "cancelado" falso
+    assert tentativas == [1, 1]                        # nenhum pedido foi aceito, então pode tentar de novo
+    assert any("cancelamento" in a for a in avisos)
+
+
+def test_pedido_que_falhou_e_aceito_na_tentativa_seguinte():
+    glue = FakeGlueClient(statement_states=["RUNNING", "RUNNING", "RUNNING", "CANCELLED"])
+    aceitos, falhas = [], [ThrottlingException("Rate exceeded")]
+
+    def cancel_instavel(SessionId, Id):
+        if falhas:
+            raise falhas.pop()
+        aceitos.append(Id)
+
+    glue.cancel_statement = cancel_instavel
+    res = _engine_pronto(glue).run("x", should_cancel=lambda: True)
+    assert aceitos == [1] and res["error"] == "Statement terminou como CANCELLED"
+
+
+def test_nova_query_na_mesma_sessao_tem_o_proprio_cancelamento():
+    glue = FakeGlueClient(statement_states=["RUNNING", "CANCELLING", "CANCELLED"])
+    eng = _engine_pronto(glue)
+    eng.run("x", should_cancel=lambda: True)
+    glue.statement_states = ["RUNNING", "CANCELLING", "CANCELLED"]
+    eng.run("y", should_cancel=lambda: True)
+    assert glue.cancelled == [1, 2]                    # um pedido para cada statement
+
+
 # --------------------------------------------------------------------------- conta
 def test_boto_session_por_modo(monkeypatch):
     chamadas = []

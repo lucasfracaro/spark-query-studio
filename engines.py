@@ -417,6 +417,9 @@ class GlueSessionEngine:
         on_submitted(stmt_id)
         t0 = time.time()
         intervalos = poll_intervals(self.POLL_FIRST_S, self.POLL_MAX_S)
+        # pedido de cancelamento deste statement (só desta execução: a próxima query tem o seu).
+        # Depois de um pedido aceito, ou se o Glue já está cancelando, só acompanha até o estado final.
+        cancelamento_aceito = False
         while True:
             st = self._glue.get_statement(SessionId=self.session_id, Id=stmt_id)["Statement"]
             state = st["State"]
@@ -439,8 +442,14 @@ class GlueSessionEngine:
             if state in ("ERROR", "CANCELLED"):
                 return {"ok": False, "error": f"Statement terminou como {state}", "traceback": "",
                         "elapsed": round(time.time() - t0, 2), "log": []}
-            if should_cancel():
-                self._glue.cancel_statement(SessionId=self.session_id, Id=stmt_id)
+            if state == "CANCELLING":
+                cancelamento_aceito = True
+            elif should_cancel() and not cancelamento_aceito:
+                try:
+                    self._glue.cancel_statement(SessionId=self.session_id, Id=stmt_id)
+                    cancelamento_aceito = True
+                except Exception as e:      # não foi aceito: nada de dar como cancelado; tenta de novo
+                    on_status(f"Não consegui pedir o cancelamento ({type(e).__name__}); tentando de novo…")
             time.sleep(next(intervalos))
 
 
